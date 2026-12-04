@@ -3,6 +3,21 @@
 All notable changes to the `SimcProfileParser` NuGet package are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## 4.10.1 - 2026-12-04
+
+### Fixed
+- **Live and PTR data, and data from different branches, no longer mix.** They shared the same cached files, so after
+  changing `UsePtrData` or `UseBranchName` the library could return data from the previous setting, even in a new
+  process. Each branch and PTR setting now has its own cache folder, e.g. `SimcProfileParserData/midnight/ptr`. Files
+  directly in `SimcProfileParserData` are no longer used and can be deleted.
+- Cached data is now checked for updates the first time it's read in a process, not just on later reads.
+- Data types that come from the same simc file now all update when that file does.
+- If GitHub can't be reached, cached files are used and a warning is logged. Previously they were deleted before a
+  replacement had downloaded.
+
+### Changed
+- `ClearCacheAsync()` only clears data for the current branch and PTR setting.
+
 ## 4.10.0 - 2026-11-10
 
 ### Added

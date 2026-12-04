@@ -15,12 +15,22 @@ namespace SimcProfileParser.DataSync
     /// <summary>
     /// The intent of this class is to manage access to the raw data files. 
     /// </summary>
-    internal class RawFileService(ILogger<RawFileService> logger) : IRawFileService
+    internal class RawFileService(ILogger<RawFileService> logger, HttpClient httpClient = null) : IRawFileService
     {
         private string BaseFileDirectory = Path.Combine(AppContext.BaseDirectory, "SimcDataCache");
         private readonly string _rawFileCacheDataFile = "FileDownloadCache.json";
         protected List<FileETag> _rawFileEtagCacheData = new();
-        private static readonly HttpClient downloadClient = new();
+        private static readonly HttpClient sharedClient = new();
+        private readonly HttpClient downloadClient = httpClient ?? sharedClient;
+
+        /// <summary>
+        /// How long to keep using cached files after a failed request before trying again, so that reads stay fast offline
+        /// </summary>
+        private static readonly TimeSpan retryDelay = TimeSpan.FromMinutes(1);
+        /// <summary>
+        /// When to next try a host (if it couldn't be reached) or URL (if it returned an error)
+        /// </summary>
+        private readonly Dictionary<string, DateTime> retryTimes = [];
 
         private readonly string rawDataFileExtension = "raw";
         private bool usePtrData = false;
@@ -41,36 +51,27 @@ namespace SimcProfileParser.DataSync
             //  and it's stored ETag matches against the remote file using a head request
 
             var localPath = Path.Combine(BaseFileDirectory, localRawFile);
+            var remoteFileUri = new Uri(_getUrl(configuration.RawFiles[localRawFile]));
 
-            var destinationRawFile = configuration.RawFiles.FirstOrDefault(r => r.Key == localRawFile);
-            var remoteFileUri = new Uri(_getUrl(destinationRawFile.Value));
-            var localFilePath = Path.Combine(BaseFileDirectory, destinationRawFile.Key);
+            if (!await DownloadFileIfInvalidAsync(remoteFileUri, localPath))
+                throw new FileNotFoundException($"Failed to obtain raw file '{localRawFile}'", localPath);
 
-            var downloaded = await DownloadFileIfInvalidAsync(remoteFileUri, localFilePath);
+            return await File.ReadAllTextAsync(localPath);
+        }
 
-            if (!downloaded)
-            {
-                if(!File.Exists(localPath))
-                    throw new FileNotFoundException($"Failed to obtain raw file '{destinationRawFile.Key}'", localPath);
+        /// <summary>
+        /// Make sure the local file is up to date, downloading it if needed.
+        /// </summary>
+        /// <returns>The ETag of the local file, or null if it isn't known</returns>
+        public async Task<string> RefreshFileAsync(string remoteFile, string localFile)
+        {
+            var remoteUri = new Uri(_getUrl(remoteFile));
+            var localPath = Path.Combine(BaseFileDirectory, localFile);
 
-                logger?.LogError("Unable to download [{destinationRawFile}] to [{localPath}]", destinationRawFile, localPath);
-                if (Directory.Exists(BaseFileDirectory))
-                {
-                    logger?.LogTrace("Listing directory contents for [{BaseFileDirectory}]", BaseFileDirectory);
-                    foreach (var file in Directory.GetFiles(BaseFileDirectory))
-                    {
-                        logger?.LogTrace("File: {file}", file);
-                    }
-                }
-                else
-                {
-                    logger?.LogError("Directory does not exist: [{BaseFileDirectory}]", BaseFileDirectory);
-                }
-            }
+            await DownloadFileIfInvalidAsync(remoteUri, localPath);
 
-            var data = await File.ReadAllTextAsync(localPath);
-
-            return data;
+            var cachedEtag = GetCachedEtag(localPath);
+            return cachedEtag?.Url == remoteUri.AbsoluteUri ? cachedEtag.ETag : null;
         }
 
         public async Task<bool> IsFileValidAsync(string remoteFile, string localFile)
@@ -82,18 +83,23 @@ namespace SimcProfileParser.DataSync
         }
 
         /// <summary>
-        /// A file is valid if it exists, and its etag has been checked within 
-        /// the last hour and matches the remote etag.
+        /// A file is valid if it exists, was downloaded from remoteUri, and its etag has been checked within
+        /// the last hour or matches the remote etag. If the remote can't be checked, the existing file stays valid.
         /// </summary>
         /// <returns></returns>
         public async Task<bool> IsFileValidAsync(Uri remoteUri, string localUri)
         {
-            // First, check if the file exists.
-            if (!File.Exists(localUri))
+            if (!HasUsableFile(remoteUri, localUri))
                 return false;
 
+            if (IsWaitingToRetry(remoteUri))
+            {
+                logger?.LogTrace("{remoteUri} failed recently, using the cached file {localUri}", remoteUri, localUri);
+                return true;
+            }
+
             // Get the etag from the cache
-            var cachedEtag = _rawFileEtagCacheData.FirstOrDefault(e => e.Filename == localUri);
+            var cachedEtag = GetCachedEtag(localUri);
 
             if (cachedEtag == null)
             {
@@ -107,10 +113,10 @@ namespace SimcProfileParser.DataSync
             {
                 var remoteEtag = await GetRemoteEtagAsync(remoteUri);
 
-                if (string.IsNullOrWhiteSpace(remoteEtag))
+                if (remoteEtag == null)
                 {
-                    logger?.LogTrace("No remote etag found for {sourceUri}", remoteUri);
-                    return false;
+                    logger?.LogWarning("Unable to check {remoteUri} for updates, using the cached file {localUri}", remoteUri, localUri);
+                    return true;
                 }
 
                 var valid = string.Equals(cachedEtag.ETag, remoteEtag, StringComparison.Ordinal);
@@ -129,9 +135,28 @@ namespace SimcProfileParser.DataSync
             return true;
         }
 
+        private FileETag GetCachedEtag(string localUri)
+            => _rawFileEtagCacheData.FirstOrDefault(e => e.Filename == localUri);
+
         /// <summary>
-        /// Check if the local file exists and the cache matches
+        /// Whether a local file exists that isn't known to be from a different URL
         /// </summary>
+        private bool HasUsableFile(Uri remoteUri, string localUri)
+        {
+            var cachedEtag = GetCachedEtag(localUri);
+
+            return File.Exists(localUri)
+                && (cachedEtag == null || cachedEtag.Url == remoteUri.AbsoluteUri);
+        }
+
+        private bool IsWaitingToRetry(Uri remoteUri)
+            => (retryTimes.TryGetValue(remoteUri.Host, out var hostRetry) && DateTime.UtcNow < hostRetry)
+            || (retryTimes.TryGetValue(remoteUri.AbsoluteUri, out var urlRetry) && DateTime.UtcNow < urlRetry);
+
+        /// <summary>
+        /// Download the file if the local copy is missing or out of date. If the download fails, any existing copy is kept.
+        /// </summary>
+        /// <returns>TRUE if there is a local file to use</returns>
         internal async Task<bool> DownloadFileIfInvalidAsync(Uri remoteUri, string localUri)
         {
             // A file is invalid if:
@@ -145,72 +170,78 @@ namespace SimcProfileParser.DataSync
             }
 
             // If we've reached this point, the local file is either missing or invalid.
-            var downloadResponse = await DownloadFileAsync(remoteUri, localUri);
+            var etag = await DownloadFileAsync(remoteUri, localUri);
 
-            // If the download was successful, save the etag.
-            if (downloadResponse)
+            if (etag != null)
             {
                 logger?.LogTrace("Successfully downloaded {sourceUri} to {destinationUri.LocalPath}", remoteUri, localUri);
 
-                var remoteEtag = await GetRemoteEtagAsync(remoteUri);
-
-                await UpdateRawFileDetailsAsync(localUri, 
-                    remoteEtag, 
+                await UpdateRawFileDetailsAsync(localUri,
+                    remoteUri,
+                    etag,
                     File.GetLastWriteTimeUtc(localUri));
-            }
-            else
-            {
-                logger?.LogError("Failure downloading file.");
+                return true;
             }
 
-            return downloadResponse;
+            if (HasUsableFile(remoteUri, localUri))
+            {
+                logger?.LogWarning("Unable to download {remoteUri}, using the cached file {localUri}", remoteUri, localUri);
+                return true;
+            }
+
+            return false;
         }
 
+        /// <summary>
+        /// Get the current etag of a remote file
+        /// </summary>
+        /// <returns>The etag, empty if the file doesn't have one, or null if the request failed</returns>
         private async Task<string> GetRemoteEtagAsync(Uri sourceUri)
         {
-            HttpRequestMessage request =
-               new(HttpMethod.Head,
-                  sourceUri);
-
-            HttpResponseMessage response;
-
             try
             {
-                response = await downloadClient.SendAsync(request);
+                using var request = new HttpRequestMessage(HttpMethod.Head, sourceUri);
+                using var response = await downloadClient.SendAsync(request);
+                response.EnsureSuccessStatusCode();
+
+                var tag = response.Headers.ETag?.Tag ?? string.Empty;
+                logger?.LogTrace("ETag for {sourceUri} is {ETag}", sourceUri, tag);
+
+                return tag;
             }
             catch (Exception ex)
             {
-                logger?.LogError(ex, "Error checking etag for {sourceUri}", sourceUri);
-                return string.Empty;
+                logger?.LogWarning(ex, "Error checking etag for {sourceUri}", sourceUri);
+                DelayRetry(sourceUri, ex);
+                return null;
             }
+        }
 
-            if (!response.IsSuccessStatusCode)
-            {
-                logger?.LogError("Error checking etag for {sourceUri}. Status code: {StatusCode}", sourceUri, response.StatusCode);
-                return string.Empty;
-            }
+        /// <summary>
+        /// Use cached files for a while after a failed request. If the host couldn't be reached this affects all of
+        /// its files, otherwise (e.g. an error response) only that URL.
+        /// </summary>
+        private void DelayRetry(Uri sourceUri, Exception exception)
+        {
+            var isUnreachable = exception is HttpRequestException { StatusCode: null } or TaskCanceledException;
 
-            var tag = response.Headers.ETag?.Tag;
-            if (string.IsNullOrWhiteSpace(tag))
-                return string.Empty;
-
-            logger?.LogTrace("ETag for {sourceUri} is {ETag}", sourceUri, tag);
-
-            return tag;
+            retryTimes[isUnreachable ? sourceUri.Host : sourceUri.AbsoluteUri] = DateTime.UtcNow + retryDelay;
         }
 
         /// <summary>
         /// Update the cache with an entry
         /// </summary>
         /// <param name="filename"></param>
+        /// <param name="remoteUri">Where the file was downloaded from</param>
         /// <param name="eTag"></param>
         /// <param name="lastModified"></param>
-        internal async Task UpdateRawFileDetailsAsync(string filename, string eTag, DateTime lastModified)
+        internal async Task UpdateRawFileDetailsAsync(string filename, Uri remoteUri, string eTag, DateTime lastModified)
         {
-            var existing = _rawFileEtagCacheData.FirstOrDefault(e => e.Filename == filename);
+            var existing = GetCachedEtag(filename);
 
             if (existing != null)
             {
+                existing.Url = remoteUri.AbsoluteUri;
                 existing.ETag = eTag;
                 existing.LastModified = lastModified;
                 existing.LastChecked = DateTime.UtcNow;
@@ -220,6 +251,7 @@ namespace SimcProfileParser.DataSync
                 _rawFileEtagCacheData.Add(new FileETag()
                 {
                     Filename = filename,
+                    Url = remoteUri.AbsoluteUri,
                     ETag = eTag,
                     LastModified = lastModified,
                     LastChecked = DateTime.UtcNow
@@ -239,12 +271,20 @@ namespace SimcProfileParser.DataSync
 
             if (File.Exists(cacheDataFile))
             {
-                var data = await File.ReadAllTextAsync(cacheDataFile);
+                try
+                {
+                    var data = await File.ReadAllTextAsync(cacheDataFile).ConfigureAwait(false);
 
-                var deserialised = JsonSerializer.Deserialize<List<FileETag>>(data);
+                    var deserialised = JsonSerializer.Deserialize<List<FileETag>>(data);
 
-                if (deserialised != null)
-                    results = deserialised;
+                    if (deserialised != null)
+                        results = deserialised;
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+                {
+                    // Without etags, files are downloaded again when next used
+                    logger?.LogWarning(ex, "Unable to read {cacheDataFile}, ignoring it.", cacheDataFile);
+                }
             }
 
             return results;
@@ -255,9 +295,7 @@ namespace SimcProfileParser.DataSync
         /// </summary>
         internal async Task SaveEtagDetailsToDiskAsync()
         {
-            var baseDirectory = new Uri(BaseFileDirectory);
-            if (!Directory.Exists(baseDirectory.LocalPath))
-                Directory.CreateDirectory(baseDirectory.LocalPath);
+            Directory.CreateDirectory(BaseFileDirectory);
 
             var cacheDataFile = Path.Combine(BaseFileDirectory, _rawFileCacheDataFile);
             var dataString = JsonSerializer.Serialize(_rawFileEtagCacheData, new JsonSerializerOptions { WriteIndented = true });
@@ -272,7 +310,7 @@ namespace SimcProfileParser.DataSync
         public async Task ConfigureAsync(string baseFileDirectory)
         {
             BaseFileDirectory = baseFileDirectory;
-            _rawFileEtagCacheData = await GetCacheDataAsync();
+            _rawFileEtagCacheData = await GetCacheDataAsync().ConfigureAwait(false);
         }
 
         public async Task DeleteAllFiles()
@@ -283,7 +321,7 @@ namespace SimcProfileParser.DataSync
             {
                 if (Directory.Exists(BaseFileDirectory))
                 {
-                    foreach (var file in Directory.GetFiles(BaseFileDirectory, $"*.{rawDataFileExtension}"))
+                    foreach (var file in Directory.GetFiles(BaseFileDirectory, $"*.{rawDataFileExtension}*")) // Including unfinished downloads
                     {
                         try 
                         { 
@@ -303,32 +341,41 @@ namespace SimcProfileParser.DataSync
         }
 
         /// <summary>
-        /// Download a file from sourceUri to destinationUri, overwriting if it exists.
+        /// Download a file from sourceUri to destinationUri. An existing file is only replaced once the download completes.
         /// </summary>
-        /// <returns></returns>
-        internal async Task<bool> DownloadFileAsync(Uri sourceUri, string destinationFile)
+        /// <returns>The etag of the downloaded file, or null if the download failed</returns>
+        internal async Task<string> DownloadFileAsync(Uri sourceUri, string destinationFile)
         {
+            var partialFile = $"{destinationFile}.{Guid.NewGuid():N}";
+
             try
             {
-                if (!Directory.Exists(BaseFileDirectory))
-                    Directory.CreateDirectory(BaseFileDirectory);
+                Directory.CreateDirectory(BaseFileDirectory);
 
-                using var s = await downloadClient.GetStreamAsync(sourceUri);
+                using var response = await downloadClient.GetAsync(sourceUri, HttpCompletionOption.ResponseHeadersRead);
+                response.EnsureSuccessStatusCode();
 
-                if (File.Exists(destinationFile))
-                    File.Delete(destinationFile);
+                using (var fs = new FileStream(partialFile, FileMode.CreateNew))
+                {
+                    await response.Content.CopyToAsync(fs);
+                }
 
-                using var fs = new FileStream(destinationFile, FileMode.CreateNew);
-                await s.CopyToAsync(fs);
+                File.Move(partialFile, destinationFile, overwrite: true);
+
+                // Files without an etag get a unique one, so they're downloaded again when next checked
+                return response.Headers.ETag?.Tag ?? Guid.NewGuid().ToString();
             }
             catch (Exception ex)
             {
                 logger?.LogError(ex, "Unable to DownloadFileAsync [{sourceUri}] to [{destinationUri}]", sourceUri, destinationFile);
-                return false;
-            }
-            return true;
-        }
+                DelayRetry(sourceUri, ex);
 
+                if (File.Exists(partialFile))
+                    File.Delete(partialFile);
+
+                return null;
+            }
+        }
 
         /// <summary>
         /// Get the flag used PTR data for data extraction

@@ -533,8 +533,9 @@ namespace SimcProfileParser
         /// vs "sc_spell_data.inc").
         /// </para>
         /// <para>
-        /// <b>Important:</b> Changing this property will clear all cached data to ensure consistency.
-        /// This may cause a temporary performance impact as data files are re-downloaded and re-parsed.
+        /// Live and PTR data are cached separately. Changing this property doesn't download anything itself: the next
+        /// read uses the files already cached for the new setting, downloading any that are missing or out of date.
+        /// Don't change it while another call is in progress, as that call could then use data from both.
         /// </para>
         /// </remarks>
         /// <seealso cref="UseBranchName"/>
@@ -566,9 +567,9 @@ namespace SimcProfileParser
         /// </list>
         /// </para>
         /// <para>
-        /// <b>Important:</b> Changing this property will clear all cached data to prevent mixing
-        /// data from different game versions. This may cause a temporary performance impact as
-        /// data files are re-downloaded and re-parsed.
+        /// Each branch's data is cached separately. Changing this property doesn't download anything itself: the next
+        /// read uses the files already cached for the new branch, downloading any that are missing or out of date.
+        /// Don't change it while another call is in progress, as that call could then use data from both.
         /// </para>
         /// <para>
         /// Data files are fetched from: 
@@ -584,17 +585,11 @@ namespace SimcProfileParser
         }
 
         /// <summary>
-        /// Clears the cached data for profiles, items, spells, and talents.
+        /// Clears the cached game data for the current <see cref="UseBranchName"/> and <see cref="UsePtrData"/> settings,
+        /// from memory and disk. Data cached for other settings is kept.
         /// </summary>
         /// <remarks>
-        /// <para>
-        /// This method will remove all cached entries associated with the current character or profile.
-        /// It is useful for refreshing data after game updates, profile changes, or debugging.
-        /// </para>
-        /// <para>
-        /// After clearing the cache, the next profile generation will
-        /// re-download and re-process all required data from SimulationCraft's data files.
-        /// </para>
+        /// After clearing the cache, data is downloaded and processed again when next needed.
         /// </remarks>
         public async Task ClearCacheAsync()
         {

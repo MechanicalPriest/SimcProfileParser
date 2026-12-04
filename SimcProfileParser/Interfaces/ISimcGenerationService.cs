@@ -8,11 +8,11 @@ namespace SimcProfileParser.Interfaces
     public interface ISimcGenerationService
     {
         /// <summary>
-        /// Set the flag to use PTR data for data extraction
+        /// Set the flag to use PTR data for data extraction. Live and PTR data are cached separately.
         /// </summary>
         bool UsePtrData { get; set; }
         /// <summary>
-        /// Set the github branch name to use for data extraction
+        /// Set the github branch name to use for data extraction. Each branch's data is cached separately.
         /// </summary>
         string UseBranchName { get; set; }
 
@@ -30,7 +30,7 @@ namespace SimcProfileParser.Interfaces
         Task<string> GetGameDataVersionAsync();
 
         /// <summary>
-        /// Clears all cached data used by the generator (both memory and disk cache).
+        /// Clears the cached data (both memory and disk cache) for the current branch and PTR setting.
         /// </summary>
         Task ClearCacheAsync();
         /// <summary>

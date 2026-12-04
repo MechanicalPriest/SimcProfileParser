@@ -6,7 +6,11 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SimcProfileParser.DataSync
@@ -14,10 +18,16 @@ namespace SimcProfileParser.DataSync
 
     internal class CacheService : ICacheService
     {
-        public string BaseFileDirectory { get; }
+        /// <summary>
+        /// The folder for the current branch and PTR setting
+        /// </summary>
+        public string BaseFileDirectory => GetCacheDirectory(UseBranchName, UsePtrData);
 
         protected List<CacheFileConfiguration> _registeredFiles = [];
-        protected Dictionary<SimcParsedFileType, object> _cachedFileData = [];
+        /// <summary>
+        /// Parsed data, with the raw file versions it was generated from
+        /// </summary>
+        protected Dictionary<SimcParsedFileType, (object Data, string RawVersions)> _cachedFileData = [];
         protected readonly IRawDataExtractionService _rawDataExtractionService;
         protected readonly ILogger<CacheService> _logger;
         private readonly IRawFileService rawFileService;
@@ -29,20 +39,37 @@ namespace SimcProfileParser.DataSync
         /// in the form of Local parsed file : Parser version
         /// </summary>
         internal const string ParsedFileVersionsFileName = "ParsedFileVersions.json";
-        private readonly System.Threading.SemaphoreSlim _parsedFileVersionsLock = new(1, 1);
+
+        /// <summary>
+        /// Stores the raw file versions each parsed file was generated from,
+        /// in the form of Local parsed file : Raw file versions
+        /// </summary>
+        internal const string ParsedFileSourcesFileName = "ParsedFileSources.json";
+
+        private readonly string _rootDirectory;
+        /// <summary>
+        /// The folder in use by the current read. Only changes while holding <see cref="_cacheLock"/>,
+        /// so changing a setting during a read can't mix data.
+        /// </summary>
+        private string _activeDirectory;
+        private readonly SemaphoreSlim _cacheLock = new(1, 1);
+
         public IReadOnlyCollection<CacheFileConfiguration> RegisteredFiles => new ReadOnlyCollection<CacheFileConfiguration>(_registeredFiles);
 
         public CacheService(IRawDataExtractionService rawDataExtractionService,
             ILogger<CacheService> logger,
-            IRawFileService rawFileService)
+            IRawFileService rawFileService,
+            string rootDirectory = null)
         {
-            BaseFileDirectory = Path.Combine(
+            _rootDirectory = rootDirectory ?? Path.Combine(
                 Path.GetTempPath(), "SimcProfileParserData");
 
             _rawDataExtractionService = rawDataExtractionService;
             _logger = logger;
             this.rawFileService = rawFileService;
-            this.rawFileService.ConfigureAsync(BaseFileDirectory).GetAwaiter().GetResult();
+            UsePtrData = rawFileService.UsePtrData;
+            UseBranchName = rawFileService.UseBranchName;
+            ApplySettingsAsync().GetAwaiter().GetResult();
 
             RegisterFileConfiguration(new CacheFileConfiguration()
             {
@@ -284,56 +311,119 @@ namespace SimcProfileParser.DataSync
             var configuration = _registeredFiles.FirstOrDefault(f => f.ParsedFileType == fileType)
                 ?? throw new ArgumentOutOfRangeException(nameof(fileType), "Supplied fileType has not been registered.");
 
-            // First check if we already have the data loaded:
-            if (_cachedFileData.TryGetValue(fileType, out object cachedData))
+            await _cacheLock.WaitAsync();
+            try
             {
+                await ApplySettingsAsync();
 
-                if (!await IsDiskCacheValidForConfiguration(configuration))
+                var rawVersions = await RefreshRawFilesAsync(configuration);
+
+                // First check if we already have the data loaded:
+                if (_cachedFileData.TryGetValue(fileType, out var cached) && cached.RawVersions == rawVersions)
                 {
-                    // Anytime a raw file is invalidated, the raw file and parsed json file should be removed,
-                    //  and the file re - obtained
-                    await DeleteDiskCacheForConfiguration(configuration);
+                    if (cached.Data is T t)
+                    {
+                        return t;
+                    }
 
-                    return await GetParsedFileContents<T>(configuration);
+                    try
+                    {
+                        return (T)Convert.ChangeType(cached.Data, typeof(T));
+                    }
+                    catch (InvalidCastException)
+                    {
+                        return default;
+                    }
                 }
 
-                if (cachedData is T t)
-                {
-                    return t;
-                }
+                return await GetParsedFileContents<T>(configuration, rawVersions);
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
+        }
 
-                try
-                {
-                    return (T)Convert.ChangeType(cachedData, typeof(T));
-                }
-                catch (InvalidCastException)
-                {
-                    return default;
-                }
+        /// <summary>
+        /// Switch to the folder for the current branch and PTR setting, if either has changed.
+        /// </summary>
+        async Task ApplySettingsAsync()
+        {
+            var branchName = UseBranchName;
+            var usePtrData = UsePtrData;
+            var directory = GetCacheDirectory(branchName, usePtrData);
+
+            if (directory == _activeDirectory)
+                return;
+
+            _cachedFileData.Clear();
+            rawFileService.SetUseBranchName(branchName);
+            rawFileService.SetUsePtrData(usePtrData);
+            await rawFileService.ConfigureAsync(directory).ConfigureAwait(false);
+            _activeDirectory = directory;
+        }
+
+        string GetCacheDirectory(string branchName, bool usePtrData)
+            => Path.Combine(_rootDirectory, GetBranchFolderName(branchName), usePtrData ? "ptr" : "live");
+
+        /// <summary>
+        /// Get a folder name for a branch that is valid on any OS and unique to that branch.
+        /// </summary>
+        internal static string GetBranchFolderName(string branchName)
+        {
+            branchName ??= string.Empty;
+
+            if (Regex.IsMatch(branchName, @"^[a-z0-9_-]{1,50}\z") && !Regex.IsMatch(branchName, @"^(con|prn|aux|nul|com\d|lpt\d)\z"))
+                return branchName;
+
+            // Replacing characters could make two branches' names the same (as could ignoring case on Windows), so add a hash.
+            // Branch names can't contain ~, so this can't match another branch's name either.
+            var safeName = Regex.Replace(branchName.ToLowerInvariant(), "[^a-z0-9_-]", "-");
+            var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(branchName)));
+
+            return $"{safeName[..Math.Min(safeName.Length, 50)]}~{hash[..12]}";
+        }
+
+        /// <summary>
+        /// Make sure the raw files for a configuration are up to date
+        /// </summary>
+        /// <returns>The versions of the raw files, which change when any of them do</returns>
+        async Task<string> RefreshRawFilesAsync(CacheFileConfiguration configuration)
+        {
+            var versions = new List<string>();
+            foreach (var rawFile in configuration.RawFiles)
+            {
+                versions.Add(await rawFileService.RefreshFileAsync(rawFile.Value, rawFile.Key));
             }
 
-            return await GetParsedFileContents<T>(configuration);
+            return string.Join("|", versions);
         }
 
         /// <summary>
         /// For a given configuration, parse and load the .json file contents into T
         /// </summary>
         /// <returns></returns>
-        async Task<T> GetParsedFileContents<T>(CacheFileConfiguration configuration)
+        async Task<T> GetParsedFileContents<T>(CacheFileConfiguration configuration, string rawVersions)
         {
-            var localPath = Path.Combine(BaseFileDirectory, configuration.LocalParsedFile);
+            var localPath = Path.Combine(_activeDirectory, configuration.LocalParsedFile);
 
             // If the file doesn't exist, generate it.
             if (!File.Exists(localPath))
             {
                 _logger?.LogTrace("File [{localPath}] does not exist, generating it...", localPath);
-                await GenerateParsedFileAsync(configuration.ParsedFileType);
+                await GenerateParsedFileAsync(configuration, rawVersions);
             }
             // If it was generated by an older version of the parser, regenerate it from the cached raw files.
             else if (await GetParsedFileVersionAsync(configuration.LocalParsedFile) != configuration.ParserVersion)
             {
                 _logger?.LogTrace("File [{localPath}] was generated by an older parser version, regenerating it...", localPath);
-                await GenerateParsedFileAsync(configuration.ParsedFileType);
+                await GenerateParsedFileAsync(configuration, rawVersions);
+            }
+            // Raw files can be shared, so may have been updated since this file was generated.
+            else if ((await ReadIndexAsync<string>(ParsedFileSourcesFileName)).GetValueOrDefault(configuration.LocalParsedFile) != rawVersions)
+            {
+                _logger?.LogTrace("File [{localPath}] was generated from different raw files, regenerating it...", localPath);
+                await GenerateParsedFileAsync(configuration, rawVersions);
             }
 
             var fileText = await File.ReadAllTextAsync(localPath);
@@ -341,66 +431,16 @@ namespace SimcProfileParser.DataSync
             var deserialisedData = JsonSerializer.Deserialize<T>(fileText)
                 ?? throw new InvalidDataException($"Failed to deserialize {configuration.LocalParsedFile} to {typeof(T).Name}.");
 
-            _cachedFileData[configuration.ParsedFileType] = deserialisedData;
+            _cachedFileData[configuration.ParsedFileType] = (deserialisedData, rawVersions);
 
             return deserialisedData;
-        }
-
-        async Task<bool> IsDiskCacheValidForConfiguration(CacheFileConfiguration configuration)
-        {
-            // First, check that all the raw files exist
-            foreach (var rawFile in configuration.RawFiles)
-            {
-                var remoteFileName = rawFile.Value;
-                var localFileName = rawFile.Key;
-
-                var isLocalFileValid = await rawFileService.IsFileValidAsync(remoteFileName, localFileName);
-                if(!isLocalFileValid)
-                {
-                    return false;
-                }
-            }
-
-            // Next, check that the parsed .json file exists
-            var localParsedFilePath = Path.Combine(BaseFileDirectory, configuration.LocalParsedFile);
-            if (!File.Exists(localParsedFilePath))
-            {
-                return false;
-            }
-
-            return true;
-        }
-
-        async Task DeleteDiskCacheForConfiguration(CacheFileConfiguration configuration)
-        {
-            // Clear the cached data for this file type
-            _cachedFileData.Remove(configuration.ParsedFileType);
-
-            // Now delete both the parsed .json file and the raw files
-            var localParsedFilePath = Path.Combine(BaseFileDirectory, configuration.LocalParsedFile);
-            if (File.Exists(localParsedFilePath))
-            {
-                File.Delete(localParsedFilePath);
-            }
-            foreach (var rawFile in configuration.RawFiles)
-            {
-                var localRawFilePath = Path.Combine(BaseFileDirectory, rawFile.Key);
-                if (File.Exists(localRawFilePath))
-                {
-                    File.Delete(localRawFilePath);
-                }
-            }
         }
 
         /// <summary>
         /// Generates a parsed .json file for the specified configuration by calling the RawDataExtractionService
         /// </summary>
-        /// <param name="fileType">Type of file to generate data for</param>
-        async Task GenerateParsedFileAsync(SimcParsedFileType fileType)
+        async Task GenerateParsedFileAsync(CacheFileConfiguration configuration, string rawVersions)
         {
-            var configuration = _registeredFiles.Where(f => f.ParsedFileType == fileType).FirstOrDefault() 
-                ?? throw new ArgumentOutOfRangeException(nameof(fileType), "Supplied fileType has not been registered.");
-
             // Gather together all the raw data the extraction service needs to run its process
             var rawData = new Dictionary<string, string>();
             foreach (var rawFile in configuration.RawFiles)
@@ -411,11 +451,12 @@ namespace SimcProfileParser.DataSync
 
             // Generate the parsed .json file
             var parsedData = _rawDataExtractionService.GenerateData(configuration.ParsedFileType, rawData);
-            var localPath = Path.Combine(BaseFileDirectory, configuration.LocalParsedFile);
+            var localPath = Path.Combine(_activeDirectory, configuration.LocalParsedFile);
 
             _logger?.LogTrace("Saving parsed json data for [{configuration.ParsedFileType}] to [{localPath}]", configuration.ParsedFileType, localPath);
             await File.WriteAllTextAsync(localPath, JsonSerializer.Serialize(parsedData));
-            await SetParsedFileVersionAsync(configuration.LocalParsedFile, configuration.ParserVersion);
+            await UpdateIndexAsync(ParsedFileVersionsFileName, configuration.LocalParsedFile, configuration.ParserVersion);
+            await UpdateIndexAsync(ParsedFileSourcesFileName, configuration.LocalParsedFile, rawVersions);
         }
 
         /// <summary>
@@ -424,47 +465,33 @@ namespace SimcProfileParser.DataSync
         /// </summary>
         async Task<int> GetParsedFileVersionAsync(string localParsedFile)
         {
-            await _parsedFileVersionsLock.WaitAsync();
-            try
-            {
-                var versions = await ReadParsedFileVersionsAsync();
-                return versions.TryGetValue(localParsedFile, out var version) ? version : 1;
-            }
-            finally
-            {
-                _parsedFileVersionsLock.Release();
-            }
+            var versions = await ReadIndexAsync<int>(ParsedFileVersionsFileName);
+            return versions.TryGetValue(localParsedFile, out var version) ? version : 1;
         }
 
-        async Task SetParsedFileVersionAsync(string localParsedFile, int version)
+        /// <summary>
+        /// Update a parsed file's entry in <see cref="ParsedFileVersionsFileName"/> or <see cref="ParsedFileSourcesFileName"/>
+        /// </summary>
+        async Task UpdateIndexAsync<T>(string indexFileName, string localParsedFile, T value)
         {
-            await _parsedFileVersionsLock.WaitAsync();
-            try
-            {
-                var versions = await ReadParsedFileVersionsAsync();
-                versions[localParsedFile] = version;
-                await File.WriteAllTextAsync(Path.Combine(BaseFileDirectory, ParsedFileVersionsFileName),
-                    JsonSerializer.Serialize(versions));
-            }
-            finally
-            {
-                _parsedFileVersionsLock.Release();
-            }
+            var index = await ReadIndexAsync<T>(indexFileName);
+            index[localParsedFile] = value;
+            await File.WriteAllTextAsync(Path.Combine(_activeDirectory, indexFileName), JsonSerializer.Serialize(index));
         }
 
-        async Task<Dictionary<string, int>> ReadParsedFileVersionsAsync()
+        async Task<Dictionary<string, T>> ReadIndexAsync<T>(string indexFileName)
         {
-            var path = Path.Combine(BaseFileDirectory, ParsedFileVersionsFileName);
+            var path = Path.Combine(_activeDirectory, indexFileName);
             if (!File.Exists(path))
                 return [];
 
             try
             {
-                return JsonSerializer.Deserialize<Dictionary<string, int>>(await File.ReadAllTextAsync(path)) ?? [];
+                return JsonSerializer.Deserialize<Dictionary<string, T>>(await File.ReadAllTextAsync(path)) ?? [];
             }
             catch (JsonException ex)
             {
-                // A corrupt versions file just means every parsed file gets treated as version 1
+                // A corrupt file is treated as having no entries, so parsed files are regenerated if needed
                 _logger?.LogWarning(ex, "Unable to read {path}, ignoring it.", path);
                 return [];
             }
@@ -486,38 +513,48 @@ namespace SimcProfileParser.DataSync
         /// <summary>
         /// Get the flag used PTR data for data extraction
         /// </summary>
-        public bool UsePtrData { get => rawFileService.UsePtrData; }
-        public void SetUsePtrData(bool usePtrData) => rawFileService.SetUsePtrData(usePtrData);
+        public bool UsePtrData { get; private set; }
+        public void SetUsePtrData(bool usePtrData) => UsePtrData = usePtrData;
 
         /// <summary>
         /// Get the github branch name used for data extraction
         /// </summary>
-        public string UseBranchName { get => rawFileService.UseBranchName; }
-        public void SetUseBranchName(string branchName) => rawFileService.SetUseBranchName(branchName);
+        public string UseBranchName { get; private set; }
+        public void SetUseBranchName(string branchName) => UseBranchName = branchName;
 
         public async Task ClearCacheAsync()
         {
-            // Clear in-memory caches
-            _cachedFileData.Clear();
-
-            // Clear on-disk cache
-            if (Directory.Exists(BaseFileDirectory))
+            await _cacheLock.WaitAsync();
+            try
             {
-                foreach (var file in Directory.GetFiles(BaseFileDirectory, $"*.{parsedDataFileExtension}"))
+                await ApplySettingsAsync();
+
+                // Clear in-memory caches
+                _cachedFileData.Clear();
+
+                // Clear on-disk cache
+                if (Directory.Exists(_activeDirectory))
                 {
-                    try
+                    foreach (var file in Directory.GetFiles(_activeDirectory, $"*.{parsedDataFileExtension}"))
                     {
-                        File.Delete(file);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogWarning(ex, "Failed to delete cache file {file}", file);
+                        try
+                        {
+                            File.Delete(file);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.LogWarning(ex, "Failed to delete cache file {file}", file);
+                        }
                     }
                 }
-            }
 
-            // Clear raw file cache
-            await rawFileService.DeleteAllFiles();
+                // Clear raw file cache
+                await rawFileService.DeleteAllFiles();
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
         }
     }
 }

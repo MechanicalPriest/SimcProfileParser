@@ -14,6 +14,6 @@ namespace SimcProfileParser.Interfaces.DataSync
         Task<string> GetFileContentsAsync(CacheFileConfiguration configuration, string localRawFile);
         void SetUsePtrData(bool usePtrData);
         void SetUseBranchName(string branchName);
-        Task<bool> IsFileValidAsync(string remoteFile, string destinationFile);
+        Task<string> RefreshFileAsync(string remoteFile, string localFile);
     }
 }

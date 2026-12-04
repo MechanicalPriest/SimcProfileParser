@@ -9,7 +9,7 @@ namespace SimcProfileParser.Interfaces.DataSync
     internal interface ICacheService
     {
         /// <summary>
-        /// The base directory the cache service stores its files
+        /// The directory the cache service stores its files for the current branch and PTR setting
         /// </summary>
         string BaseFileDirectory { get; }
 
@@ -41,7 +41,7 @@ namespace SimcProfileParser.Interfaces.DataSync
         void SetUseBranchName(string branchName);
 
         /// <summary>
-        /// Clears all cached data from memory and disk.
+        /// Clears the cached data for the current branch and PTR setting from memory and disk.
         /// </summary>
         Task ClearCacheAsync();
     }

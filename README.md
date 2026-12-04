@@ -306,7 +306,9 @@ var version = await service.GetGameDataVersionAsync();
 Console.WriteLine($"Using game data from WoW version: {version}");
 ```
 
-**Note:** Changing `UsePtrData` or `UseBranchName` will clear all cached data to prevent mixing incompatible game versions.
+**Note:** Each branch and PTR setting has its own cache, so data from different game versions is never mixed. Changing
+`UsePtrData` or `UseBranchName` doesn't download anything until data is next needed, and switching back reuses the files
+already cached.
 
 ### Data Caching
 
@@ -315,8 +317,11 @@ The library handles:
 - Automatic downloading when data is first needed
 - ETag-based cache validation to check for updates
 - Efficient memory caching of parsed data
+- Using the cached files if GitHub can't be reached
 
-Cache location: `Path.GetTempPath() + "SimcProfileParserData"`
+Cache location: `SimcProfileParserData` in `Path.GetTempPath()`, with a folder for each branch and PTR setting, e.g.
+`SimcProfileParserData/midnight/live` and `SimcProfileParserData/midnight/ptr`. `ClearCacheAsync()` clears the current
+branch and PTR setting only.
 
 ## Important Notes
 
