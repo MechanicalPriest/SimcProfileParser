@@ -233,6 +233,8 @@ namespace SimcProfileParser.DataSync
             {
                 LocalParsedFile = "ItemScalingConfigData.json",
                 ParsedFileType = SimcParsedFileType.ItemScalingConfigData,
+                // 2: also read the PTR data, whose array is named with a __ptr_ prefix
+                ParserVersion = 2,
                 RawFiles = new Dictionary<string, string>()
                 {
                     { "CurveData.raw", "item_scaling" }
@@ -243,6 +245,8 @@ namespace SimcProfileParser.DataSync
             {
                 LocalParsedFile = "ItemOffsetCurveData.json",
                 ParsedFileType = SimcParsedFileType.ItemOffsetCurveData,
+                // 2: also read the PTR data, whose array is named with a __ptr_ prefix
+                ParserVersion = 2,
                 RawFiles = new Dictionary<string, string>()
                 {
                     { "CurveData.raw", "item_scaling" }
@@ -253,6 +257,8 @@ namespace SimcProfileParser.DataSync
             {
                 LocalParsedFile = "ContentTuningData.json",
                 ParsedFileType = SimcParsedFileType.ContentTuningData,
+                // 2: also read the PTR data, whose array is named with a __ptr_ prefix
+                ParserVersion = 2,
                 RawFiles = new Dictionary<string, string>()
                 {
                     { "ContentTuning.raw", "content_tuning" }

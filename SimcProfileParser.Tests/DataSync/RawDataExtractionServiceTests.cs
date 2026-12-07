@@ -478,6 +478,78 @@ namespace SimcProfileParser.Tests.DataSync
         }
 
         [Test]
+        public void RDE_Generates_ItemScalingConfigData_Ptr()
+        {
+            // Arrange
+            RawDataExtractionService rawDataExtractionService =
+                new RawDataExtractionService(null);
+
+            // The PTR's array is named with a __ptr_ prefix
+            var incomingRawData = new Dictionary<string, string>()
+            {
+                { "CurveData.raw", "static constexpr std::array<item_scaling_config_data_t, 1> __ptr_item_scaling_config_data { {\r\n"
+                    + "  { 323, 47, 334, 90, 2 },\r\n"
+                    + "} };" }
+            };
+
+            // Act
+            var result = rawDataExtractionService.GenerateItemScalingConfigData(incomingRawData);
+
+            // Assert
+            Assert.That(result, Has.Count.EqualTo(1));
+            Assert.That(result[0].Id, Is.EqualTo(323), "Id");
+            Assert.That(result[0].ItemLevel, Is.EqualTo(334), "Item Level");
+        }
+
+        [Test]
+        public void RDE_Generates_ItemOffsetCurveData_Ptr()
+        {
+            // Arrange
+            RawDataExtractionService rawDataExtractionService =
+                new RawDataExtractionService(null);
+
+            // The PTR's array is named with a __ptr_ prefix
+            var incomingRawData = new Dictionary<string, string>()
+            {
+                { "CurveData.raw", "static constexpr std::array<item_offset_curve_data_t, 1> __ptr_item_offset_curve_data { {\r\n"
+                    + "  {  2, 6243, -6 },\r\n"
+                    + "} };" }
+            };
+
+            // Act
+            var result = rawDataExtractionService.GenerateItemOffsetCurveData(incomingRawData);
+
+            // Assert
+            Assert.That(result, Has.Count.EqualTo(1));
+            Assert.That(result[0].Id, Is.EqualTo(2), "Id");
+            Assert.That(result[0].CurveId, Is.EqualTo(6243), "Curve Id");
+        }
+
+        [Test]
+        public void RDE_Generates_ContentTuningData_Ptr()
+        {
+            // Arrange
+            RawDataExtractionService rawDataExtractionService =
+                new RawDataExtractionService(null);
+
+            // The PTR's array is named with a __ptr_ prefix
+            var incomingRawData = new Dictionary<string, string>()
+            {
+                { "ContentTuning.raw", "static constexpr std::array<content_tuning_data_t, 1> __ptr_content_tuning_data { {\r\n"
+                    + "  {    1, 0, -3, 1, 30, 0 },\r\n"
+                    + "} };" }
+            };
+
+            // Act
+            var result = rawDataExtractionService.GenerateContentTuningData(incomingRawData);
+
+            // Assert
+            Assert.That(result, Has.Count.EqualTo(1));
+            Assert.That(result[0].Id, Is.EqualTo(1), "Id");
+            Assert.That(result[0].MaxLevelSquish, Is.EqualTo(30), "Max Level Squish");
+        }
+
+        [Test]
         public void RDE_Generates_ClassBaseStats()
         {
             // Arrange

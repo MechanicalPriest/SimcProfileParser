@@ -3,6 +3,14 @@
 All notable changes to the `SimcProfileParser` NuGet package are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## 4.10.2 - 2026-12-07
+
+### Fixed
+- **Items now have the right item level and stats with PTR data.** The item scaling config, item offset curve and
+  content tuning data were read by their live array names, which the PTR data prefixes with `__ptr_`, so with
+  `UsePtrData` none was found and Midnight items fell back to a far lower item level. Data cached by earlier versions
+  is read again automatically.
+
 ## 4.10.1 - 2026-12-04
 
 ### Fixed

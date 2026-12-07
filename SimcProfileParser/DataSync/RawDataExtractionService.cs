@@ -1399,7 +1399,7 @@ namespace SimcProfileParser.DataSync
             var rawData = incomingRawData.Where(d => d.Key == "CurveData.raw").FirstOrDefault().Value;
 
             // From item_scaling_config_data_t: id, item_offset_curve_id, item_level, player_level, squish_era_id
-            return GetIntegerArrayEntries(rawData, "__item_scaling_config_data { {")
+            return GetIntegerArrayEntries(rawData, "_item_scaling_config_data { {")
                 .Where(d => d.Length == 5)
                 .Select(d => new SimcRawItemScalingConfig()
                 {
@@ -1417,7 +1417,7 @@ namespace SimcProfileParser.DataSync
             var rawData = incomingRawData.Where(d => d.Key == "CurveData.raw").FirstOrDefault().Value;
 
             // From item_offset_curve_data_t: id, curve_id, offset
-            return GetIntegerArrayEntries(rawData, "__item_offset_curve_data { {")
+            return GetIntegerArrayEntries(rawData, "_item_offset_curve_data { {")
                 .Where(d => d.Length == 3)
                 .Select(d => new SimcRawItemOffsetCurve()
                 {
@@ -1433,7 +1433,7 @@ namespace SimcProfileParser.DataSync
             var rawData = incomingRawData.Where(d => d.Key == "ContentTuning.raw").FirstOrDefault().Value;
 
             // From content_tuning_data_t: id, flags, id_expansion, min_level_squish, max_level_squish, ilevel
-            return GetIntegerArrayEntries(rawData, "__content_tuning_data { {")
+            return GetIntegerArrayEntries(rawData, "_content_tuning_data { {")
                 .Where(d => d.Length == 6)
                 .Select(d => new SimcRawContentTuning()
                 {
